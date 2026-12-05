@@ -88,13 +88,33 @@ fun konanNdkDir(target: KonanTarget): File {
     }
     // Kn-clang's Konan.downloader unpacks the Android NDK under
     //   $KONAN_DATA_DIR/dependencies/target-toolchain-2-{linux,osx,windows}-android_ndk
-    // (we use the linux one — the Linux-host clang + Linux NDK sysroot works
-    // fine for any host that can run Gradle). The per-target triple lives as
+    // The per-target triple lives as
     //   $triple/...   (e.g. aarch64-linux-android/)
     // and the clang drivers live as
     //   bin/$triple{21,29}-clang
     // We accept any of those as the "NDK is available" marker.
-    val toolchainRoot = konanDataDir.resolve("dependencies/target-toolchain-2-linux-android_ndk")
+    //
+    // ⚠️ Хост-суффикс ОБЯЗАТЕЛЬНО перебирать, а не брать только `linux`.
+    // Раньше здесь был жёстко `linux`, и на macOS-раннере проверка не
+    // находила распакованный `-osx-` NDK: все Android-JNI задачи молча
+    // уходили в SKIPPED, AAR собирался без нативных библиотек, и релиз
+    // падал на проверке «ожидалось 4 ABI». Проверено прогоном 0.1.9.
+    val deps = konanDataDir.resolve("dependencies")
+    val suffixes = listOf("linux", "osx", "windows")
+    // Порядок: сначала тот, что соответствует хосту, потом остальные —
+    // на случай, если NDK уже распакован от кросс-прогона.
+    val hostSuffix = when {
+        System.getProperty("os.name").startsWith("Mac", ignoreCase = true) -> "osx"
+        System.getProperty("os.name").startsWith("Windows", ignoreCase = true) -> "windows"
+        else -> "linux"
+    }
+    val ordered = listOf(hostSuffix) + (suffixes - hostSuffix)
+    val toolchainRoot = ordered
+        .map { deps.resolve("target-toolchain-2-$it-android_ndk") }
+        .firstOrNull { it.resolve(triple).exists() }
+        // Ни одного не нашли — возвращаем ожидаемый путь хоста: `onlyIf`
+        // увидит, что его нет, и штатно пропустит задачу.
+        ?: deps.resolve("target-toolchain-2-$hostSuffix-android_ndk")
     return toolchainRoot.resolve(triple)
 }
 
