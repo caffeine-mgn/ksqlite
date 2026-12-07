@@ -744,3 +744,41 @@ pluginManager.withPlugin("signing") {
         logger.lifecycle("[signing] No in-memory PGP key configured; publications will be signed by the publishing plugin only.")
     }
 }
+/*
+ * noalloc: проверка отсутствия аллокаций на этапе компиляции.
+ *
+ * Плагин компилятора K2, жёстко привязан к версии Kotlin (FIR-API нестабилен).
+ * При расхождении версий он МОЛЧА не работает: exit 0, ноль диагностик.
+ * Собран под 2.4.20 — ровно версия этого проекта.
+ *
+ * Аннотация @NoAlloc лежит в дереве исходников (src/commonMain/kotlin/noalloc),
+ * а не приходит артефактом: noalloc-api/noalloc-plugin в реестр не опубликованы,
+ * а CI идёт с GitHub-раннера, откуда внутренний Nexus недоступен. Плагин находит
+ * аннотацию по полному имени, поэтому копия равнозначна.
+ *
+ * Путь к плагину берётся из -PnoallocPluginJar=<path> или NOALLOC_PLUGIN_JAR.
+ * Не задан — проверка отключается: обычная сборка не должна зависеть от
+ * локального артефакта. CI, которому нужна проверка, собирает плагин из
+ * исходников и передаёт путь.
+ */
+val noallocPluginPath: String? =
+    (findProperty("noallocPluginJar") as String?) ?: System.getenv("NOALLOC_PLUGIN_JAR")
+val noallocPluginFile: File? = noallocPluginPath?.let { file(it) }
+
+if (noallocPluginFile != null && noallocPluginFile.exists()) {
+    // Аргумент надо вешать на каждую компиляцию каждого таргета: единый
+    // KotlinCompilationTask-блок до компилятора не доходит (проверено —
+    // в --info нет ни одного -Xplugin, и пробник не падал).
+    kotlin.targets.all {
+        compilations.all {
+            compileTaskProvider.configure {
+                compilerOptions.freeCompilerArgs.add("-Xplugin=${noallocPluginFile.absolutePath}")
+            }
+        }
+    }
+    logger.lifecycle("[noalloc] проверка включена: ${noallocPluginFile.name}")
+} else {
+    logger.lifecycle(
+        "[noalloc] плагин не задан (-PnoallocPluginJar=<path>) — проверка @NoAlloc отключена",
+    )
+}

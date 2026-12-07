@@ -27,14 +27,30 @@ actual class SQLiteConnection internal constructor(
     actual val isOpen: Boolean
         get() = !closed.get()
 
+    /*
+     * Три эти свойства читаются в цикле вставки (`executeUpdate` → `changes`),
+     * поэтому лямбда `locked { }` здесь не используется: она даёт объект-
+     * замыкание на каждое чтение. Монитор берётся вокруг одного нативного
+     * вызова, проверка открытости — до него.
+     */
+
     actual val lastInsertRowId: Long
-        get() = locked { SQLiteNative.lastInsertRowId(handle) }
+        get() {
+            checkOpen()
+            return synchronized(monitor) { SQLiteNative.lastInsertRowId(handle) }
+        }
 
     actual val changes: Int
-        get() = locked { SQLiteNative.changes(handle) }
+        get() {
+            checkOpen()
+            return synchronized(monitor) { SQLiteNative.changes(handle) }
+        }
 
     actual val totalChanges: Int
-        get() = locked { SQLiteNative.totalChanges(handle) }
+        get() {
+            checkOpen()
+            return synchronized(monitor) { SQLiteNative.totalChanges(handle) }
+        }
 
     actual fun prepare(sql: String): SQLitePreparedStatement =
         SQLitePreparedStatementImpl(this, sql)

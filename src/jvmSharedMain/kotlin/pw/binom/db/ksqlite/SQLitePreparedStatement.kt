@@ -29,28 +29,65 @@ actual class SQLitePreparedStatement internal constructor(
         }
     }
 
+    /*
+     * Bind-методы и executeUpdate НЕ ходят через лямбду `op { }`.
+     *
+     * Причина: лямбда с захватом (`index`, `value`, `this`) — это объект в
+     * куче на КАЖДЫЙ вызов. При вставке строки их шесть-семь на строку;
+     * в цикле на миллион строк это миллион лишних объектов, каждый из которых
+     * придётся собирать GC.
+     *
+     * Проверки те же, что были в `op`: соединение открыто, statement не
+     * закрыт. Монитор берётся только вокруг нативного вызова.
+     */
+
+    private fun bindGuard(index: Int): Long {
+        if (handle.closed) throw SQLiteException("Statement is closed")
+        conn.checkOpen()
+        if (index < 1) throw SQLiteException("bind index must be >= 1, got $index")
+        return handle.stmt
+    }
+
     actual fun bindNull(index: Int) {
-        op { stmt -> bindCheck(stmt, SQLiteNative.bindNull(stmt, index), "bindNull", index) }
+        val stmt = bindGuard(index)
+        synchronized(conn.monitor) {
+            bindCheck(stmt, SQLiteNative.bindNull(stmt, index), "bindNull", index)
+        }
     }
 
     actual fun bindLong(index: Int, value: Long) {
-        op { stmt -> bindCheck(stmt, SQLiteNative.bindLong(stmt, index, value), "bindLong", index) }
+        val stmt = bindGuard(index)
+        synchronized(conn.monitor) {
+            bindCheck(stmt, SQLiteNative.bindLong(stmt, index, value), "bindLong", index)
+        }
     }
 
     actual fun bindInt(index: Int, value: Int) {
-        op { stmt -> bindCheck(stmt, SQLiteNative.bindLong(stmt, index, value.toLong()), "bindInt", index) }
+        val stmt = bindGuard(index)
+        synchronized(conn.monitor) {
+            bindCheck(stmt, SQLiteNative.bindLong(stmt, index, value.toLong()), "bindInt", index)
+        }
     }
 
     actual fun bindDouble(index: Int, value: Double) {
-        op { stmt -> bindCheck(stmt, SQLiteNative.bindDouble(stmt, index, value), "bindDouble", index) }
+        val stmt = bindGuard(index)
+        synchronized(conn.monitor) {
+            bindCheck(stmt, SQLiteNative.bindDouble(stmt, index, value), "bindDouble", index)
+        }
     }
 
     actual fun bindText(index: Int, value: String) {
-        op { stmt -> bindCheck(stmt, SQLiteNative.bindText(stmt, index, value), "bindText", index) }
+        val stmt = bindGuard(index)
+        synchronized(conn.monitor) {
+            bindCheck(stmt, SQLiteNative.bindText(stmt, index, value), "bindText", index)
+        }
     }
 
     actual fun bindBlob(index: Int, value: ByteArray) {
-        op { stmt -> bindCheck(stmt, SQLiteNative.bindBlob(stmt, index, value), "bindBlob", index) }
+        val stmt = bindGuard(index)
+        synchronized(conn.monitor) {
+            bindCheck(stmt, SQLiteNative.bindBlob(stmt, index, value), "bindBlob", index)
+        }
     }
 
     actual fun bindVector(index: Int, value: FloatArray) {
@@ -62,31 +99,53 @@ actual class SQLitePreparedStatement internal constructor(
     }
 
     actual fun clearBindings() {
-        op { stmt -> SQLiteNative.clearBindings(stmt) }
+        if (handle.closed) throw SQLiteException("Statement is closed")
+        conn.checkOpen()
+        val stmt = handle.stmt
+        synchronized(conn.monitor) {
+            SQLiteNative.clearBindings(stmt)
+        }
     }
 
     actual fun executeUpdate(): Int {
-        val rc = op { stmt -> SQLiteNative.step(stmt) }
+        if (handle.closed) throw SQLiteException("Statement is closed")
+        conn.checkOpen()
+        val stmt = handle.stmt
+
+        val rc = synchronized(conn.monitor) { SQLiteNative.step(stmt) }
         return when (rc) {
             SQLiteNative.sqliteDone(), SQLiteNative.sqliteOk() -> {
-                op { stmt -> SQLiteNative.reset(stmt) }
+                synchronized(conn.monitor) { SQLiteNative.reset(stmt) }
                 conn.changes
             }
             else -> throw mapError(conn, rc, "executeUpdate")
         }
     }
 
-    actual fun executeQuery(): SQLiteResultSet = op { SQLiteResultSetImpl(handle) }
+    actual fun executeQuery(): SQLiteResultSet {
+        if (handle.closed) throw SQLiteException("Statement is closed")
+        conn.checkOpen()
+        return SQLiteResultSetImpl(handle)
+    }
 
     actual fun reset() {
-        op { stmt -> SQLiteNative.reset(stmt) }
+        if (handle.closed) throw SQLiteException("Statement is closed")
+        conn.checkOpen()
+        val stmt = handle.stmt
+        synchronized(conn.monitor) { SQLiteNative.reset(stmt) }
     }
 
     actual override fun close() {
         conn.finalizeStmt(handle)
     }
 
-    /** Выполняет [block] над statement'ом под монитором соединения. */
+    /**
+     * Общая обёртка над statement'ом под монитором соединения.
+     *
+     * Оставлена для путей, где лямбда не в горячем такте (подготовка,
+     * редкие операции). Горячие bind/step/reset идут напрямую — см.
+     * комментарий выше.
+     */
     private fun <T> op(block: (Long) -> T): T = synchronized(conn.monitor) {
         conn.checkOpen()
         if (closed) throw SQLiteException("Statement is closed")
