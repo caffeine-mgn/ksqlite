@@ -17,8 +17,20 @@ internal class StmtHandle internal constructor(
     internal val stmt: Long,
     internal val conn: SQLiteConnection,
 ) {
-    /** Защищено [SQLiteConnection.monitor]. */
+    /** Защищено [SQLiteConnection.guard]. */
     internal var closed = false
+
+    /**
+     * Свой guard времени жизни ЭТОГО statement'а.
+     *
+     * Почему отдельный, а не guard соединения: закрытие statement'а
+     * (`ps.close()` → `sqlite3_finalize`) освобождает handle statement'а, а не
+     * соединения. Guard соединения такой `finalize` не задерживает, и читатель
+     * внутри `rs.next()` остаётся с освобождённым `sqlite3_stmt` — SIGFPE в
+     * `sqlite3VdbeExec`, что и воспроизвёл тест
+     * `concurrent close never crashes the JVM`.
+     */
+    internal val lifetime = NativeGuard()
 }
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
@@ -79,7 +91,7 @@ internal fun mapError(
 
 internal fun SQLiteConnection.errorMessage(): String {
     val buf = ByteArray(512)
-    val n = monitor.withLock { SQLiteNative.errmsg(handle, buf, buf.size) }
+    val n = locked { SQLiteNative.errmsg(handle, buf, buf.size) }
     if (n <= 0) return "unknown"
     return buf.copyOf(buf.size).toString(Charsets.UTF_8)
 }

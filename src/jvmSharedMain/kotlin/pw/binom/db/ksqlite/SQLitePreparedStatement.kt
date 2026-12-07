@@ -50,42 +50,42 @@ actual class SQLitePreparedStatement internal constructor(
 
     actual fun bindNull(index: Int) {
         val stmt = bindGuard(index)
-        synchronized(conn.monitor) {
+        runGuarded {
             bindCheck(stmt, SQLiteNative.bindNull(stmt, index), "bindNull", index)
         }
     }
 
     actual fun bindLong(index: Int, value: Long) {
         val stmt = bindGuard(index)
-        synchronized(conn.monitor) {
+        runGuarded {
             bindCheck(stmt, SQLiteNative.bindLong(stmt, index, value), "bindLong", index)
         }
     }
 
     actual fun bindInt(index: Int, value: Int) {
         val stmt = bindGuard(index)
-        synchronized(conn.monitor) {
+        runGuarded {
             bindCheck(stmt, SQLiteNative.bindLong(stmt, index, value.toLong()), "bindInt", index)
         }
     }
 
     actual fun bindDouble(index: Int, value: Double) {
         val stmt = bindGuard(index)
-        synchronized(conn.monitor) {
+        runGuarded {
             bindCheck(stmt, SQLiteNative.bindDouble(stmt, index, value), "bindDouble", index)
         }
     }
 
     actual fun bindText(index: Int, value: String) {
         val stmt = bindGuard(index)
-        synchronized(conn.monitor) {
+        runGuarded {
             bindCheck(stmt, SQLiteNative.bindText(stmt, index, value), "bindText", index)
         }
     }
 
     actual fun bindBlob(index: Int, value: ByteArray) {
         val stmt = bindGuard(index)
-        synchronized(conn.monitor) {
+        runGuarded {
             bindCheck(stmt, SQLiteNative.bindBlob(stmt, index, value), "bindBlob", index)
         }
     }
@@ -102,7 +102,7 @@ actual class SQLitePreparedStatement internal constructor(
         if (handle.closed) throw SQLiteException("Statement is closed")
         conn.checkOpen()
         val stmt = handle.stmt
-        synchronized(conn.monitor) {
+        runGuarded {
             SQLiteNative.clearBindings(stmt)
         }
     }
@@ -112,10 +112,10 @@ actual class SQLitePreparedStatement internal constructor(
         conn.checkOpen()
         val stmt = handle.stmt
 
-        val rc = synchronized(conn.monitor) { SQLiteNative.step(stmt) }
+        val rc = conn.lockedStmt(handle) { SQLiteNative.step(it) }
         return when (rc) {
             SQLiteNative.sqliteDone(), SQLiteNative.sqliteOk() -> {
-                synchronized(conn.monitor) { SQLiteNative.reset(stmt) }
+                conn.lockedStmt(handle) { SQLiteNative.reset(it) }
                 conn.changes
             }
             else -> throw mapError(conn, rc, "executeUpdate")
@@ -132,7 +132,7 @@ actual class SQLitePreparedStatement internal constructor(
         if (handle.closed) throw SQLiteException("Statement is closed")
         conn.checkOpen()
         val stmt = handle.stmt
-        synchronized(conn.monitor) { SQLiteNative.reset(stmt) }
+        conn.lockedStmt(handle) { SQLiteNative.reset(it) }
     }
 
     actual override fun close() {
@@ -146,10 +146,23 @@ actual class SQLitePreparedStatement internal constructor(
      * редкие операции). Горячие bind/step/reset идут напрямую — см.
      * комментарий выше.
      */
-    private fun <T> op(block: (Long) -> T): T = synchronized(conn.monitor) {
+    private inline fun <T> op(block: (Long) -> T): T = conn.lockedStmt(handle) { block(it) }
+
+    /**
+     * Держит handle от освобождения на время нативного вызова.
+     *
+     * Лямбда inline, поэтому объекта в куче не создаёт: горячие bind/step
+     * не платят за защиту.
+     */
+    private inline fun <T> runGuarded(block: () -> T): T {
         conn.checkOpen()
-        if (closed) throw SQLiteException("Statement is closed")
-        block(handle.stmt)
+        if (!conn.guard.enter()) throw SQLiteException("Connection is closing")
+        try {
+            if (closed) throw SQLiteException("Statement is closed")
+            return block()
+        } finally {
+            conn.guard.exit()
+        }
     }
 
     private fun bindCheck(stmt: Long, rc: Int, op: String, index: Int) {

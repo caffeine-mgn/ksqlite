@@ -1,7 +1,5 @@
 package pw.binom.db.ksqlite
 
-import kotlin.concurrent.withLock
-
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
@@ -12,23 +10,20 @@ actual class SQLiteConnection internal constructor(
     private val closed = AtomicBoolean(false)
 
     /**
-     * Монитор, под которым выполняются ВСЕ обращения к нативному handle:
-     * соединение, его statements и result sets. Нужен, потому что sqlite3 —
-     * не потокобезопасный объект: без общей блокировки `sqlite3_finalize`
-     * (закрытие statement'а/соединения) мог выполниться между проверкой
-     * `checkOpen()` и самим нативным вызовом в другом потоке. Тогда вызов
-     * шёл на уже освобождённый `sqlite3_stmt` и JVM падала SIGSEGV'ом
-     * внутри `pthread_mutex_lock` (см. hs_err_pid*.log в репозитории).
-     */
-    /**
-     * Монитор всех нативных вызовов.
+     * Защита времени жизни нативного handle — общая для ВСЕХ платформ
+     * (`commonMain`), а не JVM-мьютекс.
      *
-     * ReentrantLock, а не `Any()`: горячий путь чтения берёт его императивно
-     * (`enterRead`/`exitRead`), чтобы не создавать лямбду на каждый геттер.
-     * Смешивать `synchronized` и `ReentrantLock` над одним объектом нельзя —
-     * это разные механизмы, и два потока войдут одновременно.
+     * Раньше здесь стоял `ReentrantLock`: он защищал от `sqlite3_finalize`,
+     * выполняющегося между `checkOpen()` и нативным вызовом (падения
+     * SIGSEGV в `pthread_mutex_lock`). Но ReentrantLock есть только на JVM, а
+     * такой же разрыв окна существует и в нативе — там защиты не было вовсе.
+     *
+     * [NativeGuard] закрывает окно счётчиком ссылок: читатели не блокируют
+     * друг друга, закрытие ждёт их выхода. От гонки данных внутри SQLite
+     * защищаться не нужно — библиотека собрана с `SQLITE_THREADSAFE=1`
+     * (serialized, проверено `sqlite3_threadsafe()`), у неё свой мьютекс.
      */
-    internal val monitor = java.util.concurrent.locks.ReentrantLock()
+    internal val guard = NativeGuard()
 
     init {
         require(handle != 0L) { "Tried to wrap a null SQLite handle" }
@@ -47,19 +42,19 @@ actual class SQLiteConnection internal constructor(
     actual val lastInsertRowId: Long
         get() {
             checkOpen()
-            return monitor.withLock { SQLiteNative.lastInsertRowId(handle) }
+            return locked { SQLiteNative.lastInsertRowId(handle) }
         }
 
     actual val changes: Int
         get() {
             checkOpen()
-            return monitor.withLock { SQLiteNative.changes(handle) }
+            return locked { SQLiteNative.changes(handle) }
         }
 
     actual val totalChanges: Int
         get() {
             checkOpen()
-            return monitor.withLock { SQLiteNative.totalChanges(handle) }
+            return locked { SQLiteNative.totalChanges(handle) }
         }
 
     actual fun prepare(sql: String): SQLitePreparedStatement =
@@ -99,32 +94,46 @@ actual class SQLiteConnection internal constructor(
     }
 
     actual override fun close() {
-        monitor.withLock {
-            if (closed.compareAndSet(false, true)) {
-                SQLiteNative.close(handle)
-            }
+        // guard.close() сам гарантирует единственного закрывающего: повторный
+        // вызов вернёт false и НЕ станет освобождать handle второй раз.
+        if (guard.close()) {
+            closed.set(true)
+            SQLiteNative.close(handle)
         }
     }
 
     /**
-     * Выполняет [block] под [monitor], предварительно убедившись, что
-     * соединение ещё открыто. Все нативные вызовы обязаны идти через этот
-     * метод (или [locked]), иначе `close()` из другого потока может
-     * освободить handle прямо во время вызова.
+     * Выполняет [block], удерживая handle от освобождения.
+     *
+     * Лямбда здесь inline, поэтому объекта в куче не создаёт. Все нативные
+     * вызовы обязаны идти через этот метод (или [guardedStmt]), иначе `close()`
+     * из другого потока освободит handle прямо во время вызова.
      */
-    internal fun <T> locked(block: () -> T): T = monitor.withLock {
+    internal inline fun <T> locked(block: () -> T): T {
         checkOpen()
-        block()
+        if (!guard.enter()) throw SQLiteException("Connection is closing")
+        try {
+            return block()
+        } finally {
+            guard.exit()
+        }
     }
 
-    /**
-     * Выполняет нативную операцию над statement'ом под [monitor], проверяя
-     * и соединение, и сам statement.
-     */
-    internal fun <T> lockedStmt(stmt: StmtHandle, block: (Long) -> T): T = monitor.withLock {
+    /** Как [guarded], но дополнительно проверяет, что statement жив. */
+    internal inline fun <T> lockedStmt(stmt: StmtHandle, block: (Long) -> T): T {
         checkOpen()
-        if (stmt.closed) throw SQLiteException("Statement is closed")
-        block(stmt.stmt)
+        if (!guard.enter()) throw SQLiteException("Connection is closing")
+        try {
+            if (!stmt.lifetime.enter()) throw SQLiteException("Statement is closing")
+            try {
+                if (stmt.closed) throw SQLiteException("Statement is closed")
+                return block(stmt.stmt)
+            } finally {
+                stmt.lifetime.exit()
+            }
+        } finally {
+            guard.exit()
+        }
     }
 
     /**
@@ -134,55 +143,71 @@ actual class SQLiteConnection internal constructor(
      * вызов геттера. В цикле `while (rs.next()) { rs.getLong(0) }` это лишний
      * объект на строку.
      *
-     * Монитор берётся императивно: границу критической секции задаёт
-     * вызывающий. Это ОДИН и тот же монитор, что у `withLock`, поэтому
-     * потокобезопасность сохраняется: параллельный `finalizeStmt` не выдернет
-     * handle из-под читающего геттера.
-     *
      * Возвращает handle statement'а. Вызывающий ОБЯЗАН вызвать [exitRead]
      * в `finally`.
      */
     internal fun enterRead(stmt: StmtHandle): Long {
-        monitor.lock()
-        try {
-            checkOpen()
-            if (stmt.closed) throw SQLiteException("Statement is closed")
-            return stmt.stmt
-        } catch (e: Throwable) {
-            monitor.unlock()
-            throw e
+        checkOpen()
+        if (!guard.enter()) throw SQLiteException("Connection is closing")
+        if (!stmt.lifetime.enter()) {
+            guard.exit()
+            throw SQLiteException("Statement is closing")
         }
-    }
-
-    /** Снимает монитор, взятый [enterRead]. Обязателен в `finally`. */
-    internal fun exitRead() {
-        monitor.unlock()
+        if (stmt.closed) {
+            stmt.lifetime.exit()
+            guard.exit()
+            throw SQLiteException("Statement is closed")
+        }
+        return stmt.stmt
     }
 
     /**
-     * Закрывает statement (финализирует handle) под [monitor].
+     * Снимает защиту, взятую [enterRead].
+     *
+     * Снимает ОБА уровня: guard соединения и lifetime statement'а. Раньше
+     * снимался только guard — lifetime оставался занятым навсегда, и
+     * `finalizeStmt` после первого чтения не проходил никогда (утечка handle).
+     * Обязателен в `finally`.
+     */
+    internal fun exitRead(stmt: StmtHandle) {
+        stmt.lifetime.exit()
+        guard.exit()
+    }
+
+    /**
+     * Закрывает statement (финализирует нативный handle).
+     *
+     * Ждёт, пока выйдут читатели ЭТОГО statement'а (`holder.lifetime`), и только
+     * потом вызывает `sqlite3_finalize`. Без этого ожидания `rs.next()`,
+     * выполняющийся в другом потоке, продолжил бы работу с освобождённым
+     * `sqlite3_stmt` — SIGFPE внутри `sqlite3VdbeExec`.
      *
      * @return false, если statement уже был закрыт/финализирован.
      */
-    internal fun finalizeStmt(stmt: StmtHandle): Boolean = monitor.withLock {
-        if (stmt.closed) return@withLock false
+    internal fun finalizeStmt(stmt: StmtHandle): Boolean {
+        // Дожидаемся читателей и становимся единственным закрывающим.
+        if (!stmt.lifetime.close()) return false
         stmt.closed = true
         val handle = stmt.stmt
         if (handle != 0L) {
             SQLiteNative.finalize(handle)
         }
-        true
+        return true
     }
 
     /** Сбрасывает курсор statement'а; после finalize — no-op. */
     internal fun resetStmt(stmt: StmtHandle) {
-        monitor.withLock {
-            if (stmt.closed || closed.get()) return
+        if (closed.get()) return
+        if (!stmt.lifetime.enter()) return
+        try {
+            if (stmt.closed) return
             SQLiteNative.reset(stmt.stmt)
+        } finally {
+            stmt.lifetime.exit()
         }
     }
 
-    /** Проверка «открыто ли» без блокировки. Вызывать только под [monitor]. */
+    /** Проверка «открыто ли». Дёшево: чтение атомарного флага. */
     internal fun checkOpen() {
         if (closed.get()) throw SQLiteException("Connection is closed")
     }

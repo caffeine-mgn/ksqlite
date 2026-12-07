@@ -1,10 +1,11 @@
 package pw.binom.db.ksqlite
 
+import kotlin.concurrent.atomics.AtomicBoolean
 import noalloc.NoAlloc
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.atomic.AtomicBoolean
 
+@OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
 @Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
 actual class SQLiteResultSet internal constructor(
     internal val holder: StmtHandle,
@@ -13,47 +14,32 @@ actual class SQLiteResultSet internal constructor(
     private val closed = AtomicBoolean(false)
 
     /**
-     * Каждое обращение к нативному statement'у идёт под монитором соединения:
-     * пока мы читаем колонку, никто не может финализировать statement или
-     * закрыть соединение.
-     */
-    private fun <T> stmtOp(block: (Long) -> T): T {
-        if (closed.get()) throw SQLiteException("ResultSet is closed")
-        return holder.conn.lockedStmt(holder, block)
-    }
-
-    /**
-     * Взять нативное чтение без лямбды.
+     * Чтение колонки под защитой времени жизни STATEMENT'а.
      *
-     * Зачем не [stmtOp]: лямбда с захватом (`index`, `this`) — это объект в
-     * куче на КАЖДЫЙ вызов геттера. В цикле `while (rs.next()) { rs.getLong(0) }`
-     * это ровно один лишний объект на строку.
+     * Почему guard statement'а, а не соединения: `ps.close()` освобождает
+     * `sqlite3_stmt`, и guard соединения такой `finalize` не задерживает.
+     * Раньше здесь был `ReentrantLock` соединения — он задерживал, потому что
+     * был один на всё. Теперь жизнь statement'а защищена отдельно.
      *
-     * Потокобезопасность сохранена: монитор берётся в
-     * [SQLiteConnection.enterRead] и снимается в `finally` — тот же самый
-     * монитор, что у `lockedStmt`. Параллельный `finalizeStmt` не выдернет
-     * handle из-под читающего геттера.
-     *
-     * `@NoAlloc` здесь невозможен: проверки бросают `SQLiteException`, а
-     * создание исключения — аллокация. Плагин ловит это корректно, и это
-     * осознанный компромисс: диагностика важнее обещания.
+     * `@NoAlloc` невозможен: проверки бросают `SQLiteException`, а создание
+     * исключения — аллокация. Плагин ловит это корректно, и это осознанный
+     * компромисс: диагностика важнее обещания.
      */
     private inline fun <T> readOp(block: (Long) -> T): T {
-        if (closed.get()) throw SQLiteException("ResultSet is closed")
-        // inline: лямбда встраивается в точку вызова и объекта в куче не создаёт.
-        // handle приходит из enterRead — он же держит монитор до exitRead.
-        val stmt = holder.conn.enterRead(holder)
-        return try {
-            block(stmt)
+        if (closed.load()) throw SQLiteException("ResultSet is closed")
+        if (!holder.lifetime.enter()) throw SQLiteException("Statement is closing")
+        try {
+            if (holder.closed) throw SQLiteException("Statement is closed")
+            return block(holder.stmt)
         } finally {
-            holder.conn.exitRead()
+            holder.lifetime.exit()
         }
     }
 
     actual val columnCount: Int
-        get() = stmtOp { SQLiteNative.columnCount(it) }
+        get() = readOp { SQLiteNative.columnCount(it) }
 
-    actual fun next(): Boolean = stmtOp { stmt ->
+    actual fun next(): Boolean = readOp { stmt ->
         val rc = SQLiteNative.step(stmt)
         when (rc) {
             SQLiteNative.sqliteRow() -> true
@@ -62,7 +48,7 @@ actual class SQLiteResultSet internal constructor(
         }
     }
 
-    actual fun columnName(index: Int): String = stmtOp { stmt ->
+    actual fun columnName(index: Int): String = readOp { stmt ->
         SQLiteNative.columnName(stmt, index)
             ?: throw SQLiteException("columnName($index): null pointer")
     }
@@ -106,25 +92,24 @@ actual class SQLiteResultSet internal constructor(
         }
     }
 
-    actual fun getText(index: Int): String? = stmtOp { stmt ->
+    actual fun getText(index: Int): String? = readOp { stmt ->
         SQLiteNative.getText(stmt, index)
     }
 
-    actual fun getBlob(index: Int): ByteArray? = stmtOp { stmt ->
+    actual fun getBlob(index: Int): ByteArray? = readOp { stmt ->
         SQLiteNative.getBytes(stmt, index)
     }
 
     actual fun getVector(index: Int): FloatArray? {
-        // sqlite-vec stores float32 vectors as a raw BLOB: N * 4 bytes, no
-        // header. Same format as bindVector — keep them symmetric.
         val bytes = getBlob(index) ?: return null
-        require(bytes.size % 4 == 0) {
-            "vector column $index has ${bytes.size} bytes; expected a multiple of 4"
+        // sqlite-vec stores float32 vectors as a raw BLOB: N * 4 bytes, no
+        // header. ByteOrder.nativeOrder() — SQLite пишет в порядке платформы.
+        if (bytes.size % 4 != 0) {
+            throw SQLiteException("vector blob size ${bytes.size} is not a multiple of 4")
         }
-        val n = bytes.size / 4
-        val out = FloatArray(n)
-        ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).asFloatBuffer().get(out)
-        return out
+        val floats = FloatArray(bytes.size / 4)
+        ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).asFloatBuffer().get(floats)
+        return floats
     }
 
     actual fun getJson(index: Int): Json? = getText(index)?.let(::Json)
@@ -141,10 +126,8 @@ actual class SQLiteResultSet internal constructor(
 
     actual override fun close() {
         if (closed.compareAndSet(false, true)) {
-            // Для resultset'а prepared statement'а НЕ финализируем stmt: его
-            // владелец — сам PreparedStatement, курсор сбрасываем, чтобы
-            // statement можно было переиспользовать. Если statement уже
-            // закрыт (или его закрыли параллельно) — reset становится no-op.
+            // Сброс курсора: statement может быть переиспользован. Делается
+            // под guard'ом statement'а — тот же, что у читателей.
             holder.conn.resetStmt(holder)
         }
     }
