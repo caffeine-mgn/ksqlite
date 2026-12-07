@@ -13,9 +13,9 @@ actual class SQLiteResultSet internal constructor(
     private val closed = AtomicBoolean(false)
 
     /**
-     * Каждое обращение к нативному statement'у идёт под
-     * [SQLiteConnection.monitor]: пока мы читаем колонку, никто не может
-     * финализировать statement или закрыть соединение.
+     * Каждое обращение к нативному statement'у идёт под монитором соединения:
+     * пока мы читаем колонку, никто не может финализировать statement или
+     * закрыть соединение.
      */
     private fun <T> stmtOp(block: (Long) -> T): T {
         if (closed.get()) throw SQLiteException("ResultSet is closed")
@@ -23,23 +23,31 @@ actual class SQLiteResultSet internal constructor(
     }
 
     /**
-     * Начать операцию чтения без лямбды.
+     * Взять нативное чтение без лямбды.
      *
      * Зачем не [stmtOp]: лямбда с захватом (`index`, `this`) — это объект в
      * куче на КАЖДЫЙ вызов геттера. В цикле `while (rs.next()) { rs.getLong(0) }`
-     * это ровно один лишний объект на строку. Тело открывается явно, а
-     * закрытие — не нужно: монитор держится только на время нативного вызова.
+     * это ровно один лишний объект на строку.
      *
-     * Возвращает handle statement'а либо 0, если читать нельзя (тогда вызывающий
-     * обязан бросить). Проверки — те же, что в [stmtOp].
+     * Потокобезопасность сохранена: монитор берётся в
+     * [SQLiteConnection.enterRead] и снимается в `finally` — тот же самый
+     * монитор, что у `lockedStmt`. Параллельный `finalizeStmt` не выдернет
+     * handle из-под читающего геттера.
+     *
+     * `@NoAlloc` здесь невозможен: проверки бросают `SQLiteException`, а
+     * создание исключения — аллокация. Плагин ловит это корректно, и это
+     * осознанный компромисс: диагностика важнее обещания.
      */
-    // @NoAlloc здесь невозможен: проверки бросают SQLiteException, а создание
-    // исключения — аллокация. Плагин ловит это корректно. Оптимизация достигнута
-    // другим: лямбда stmtOp { } из горячего пути убрана (см. комментарий выше).
-    private fun openStmt(@Suppress("UNUSED_PARAMETER") index: Int): Long {
+    private inline fun <T> readOp(block: (Long) -> T): T {
         if (closed.get()) throw SQLiteException("ResultSet is closed")
-        if (holder.closed) throw SQLiteException("Statement is closed")
-        return holder.stmt
+        // inline: лямбда встраивается в точку вызова и объекта в куче не создаёт.
+        // handle приходит из enterRead — он же держит монитор до exitRead.
+        val stmt = holder.conn.enterRead(holder)
+        return try {
+            block(stmt)
+        } finally {
+            holder.conn.exitRead()
+        }
     }
 
     actual val columnCount: Int
@@ -59,9 +67,8 @@ actual class SQLiteResultSet internal constructor(
             ?: throw SQLiteException("columnName($index): null pointer")
     }
 
-    actual fun columnType(index: Int): SqlType {
-        val stmt = openStmt(index)
-        return when (SQLiteNative.columnType(stmt, index)) {
+    actual fun columnType(index: Int): SqlType = readOp { stmt ->
+        when (SQLiteNative.columnType(stmt, index)) {
             SQLiteNative.sqliteInteger() -> SqlType.INTEGER
             SQLiteNative.sqliteFloat() -> SqlType.REAL
             SQLiteNative.sqliteText() -> SqlType.TEXT
@@ -71,32 +78,28 @@ actual class SQLiteResultSet internal constructor(
         }
     }
 
-    actual fun isNull(index: Int): Boolean {
-        val stmt = openStmt(index)
-        return SQLiteNative.columnType(stmt, index) == SQLiteNative.sqliteNull()
+    actual fun isNull(index: Int): Boolean = readOp { stmt ->
+        SQLiteNative.columnType(stmt, index) == SQLiteNative.sqliteNull()
     }
 
-    actual fun getLong(index: Int): Long? {
-        val stmt = openStmt(index)
-        return if (SQLiteNative.columnType(stmt, index) == SQLiteNative.sqliteNull()) {
+    actual fun getLong(index: Int): Long? = readOp { stmt ->
+        if (SQLiteNative.columnType(stmt, index) == SQLiteNative.sqliteNull()) {
             null
         } else {
             SQLiteNative.getLong(stmt, index)
         }
     }
 
-    actual fun getInt(index: Int): Int? {
-        val stmt = openStmt(index)
-        return if (SQLiteNative.columnType(stmt, index) == SQLiteNative.sqliteNull()) {
+    actual fun getInt(index: Int): Int? = readOp { stmt ->
+        if (SQLiteNative.columnType(stmt, index) == SQLiteNative.sqliteNull()) {
             null
         } else {
             SQLiteNative.getLong(stmt, index).toInt()
         }
     }
 
-    actual fun getDouble(index: Int): Double? {
-        val stmt = openStmt(index)
-        return if (SQLiteNative.columnType(stmt, index) == SQLiteNative.sqliteNull()) {
+    actual fun getDouble(index: Int): Double? = readOp { stmt ->
+        if (SQLiteNative.columnType(stmt, index) == SQLiteNative.sqliteNull()) {
             null
         } else {
             SQLiteNative.getDouble(stmt, index)

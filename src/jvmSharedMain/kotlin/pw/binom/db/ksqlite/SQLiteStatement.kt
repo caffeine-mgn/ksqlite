@@ -1,5 +1,7 @@
 package pw.binom.db.ksqlite
 
+import kotlin.concurrent.withLock
+
 /**
  * Общий handle скомпилированного `sqlite3_stmt` для [SQLiteStatement] и
  * [SQLitePreparedStatement] (и их result sets).
@@ -77,7 +79,7 @@ internal fun mapError(
 
 internal fun SQLiteConnection.errorMessage(): String {
     val buf = ByteArray(512)
-    val n = synchronized(monitor) { SQLiteNative.errmsg(handle, buf, buf.size) }
+    val n = monitor.withLock { SQLiteNative.errmsg(handle, buf, buf.size) }
     if (n <= 0) return "unknown"
     return buf.copyOf(buf.size).toString(Charsets.UTF_8)
 }
