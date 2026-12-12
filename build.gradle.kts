@@ -42,7 +42,7 @@ version = when {
     else -> "0.1.7"
 }
 
-val KOTLIN_VERSION = "2.4.20"
+val KOTLIN_VERSION = "2.5.0"
 
 val NATIVE_SQLITE_SRC = file("${layout.projectDirectory}/src/native/sqlite3.c")
 val NATIVE_VEC_SRC = file("${layout.projectDirectory}/src/native/sqlite-vec/sqlite-vec.c")
@@ -196,16 +196,12 @@ kotlin {
     linuxX64()
     linuxArm64()
     mingwX64()
-    macosX64()
     macosArm64()
     iosX64()
     iosArm64()
     iosSimulatorArm64()
-    tvosX64()
     tvosArm64()
     tvosSimulatorArm64()
-    watchosX64()
-    watchosArm32()
     watchosArm64()
     watchosSimulatorArm64()
     androidNativeArm32()
@@ -520,6 +516,16 @@ kotlin {
                 // участником общей пуловой логики, и каждую очередь/пинг/уборку
                 // пришлось бы писать заново внутри адаптера.
                 api("pw.binom.db:kdatabase:0.1.0")
+                // @NoAlloc приходит АРТЕФАКТОМ, а не копией в исходниках.
+                //
+                // Раньше метка лежала в src/commonMain/kotlin/noalloc/NoAlloc.kt.
+                // Как только потребитель получал две библиотеки со своими копиями
+                // (ksqlite + link), Android-сборка падала:
+                //   Duplicate class noalloc.NoAlloc found in modules
+                //     ksqlite-debug.aar и link-android:41
+                // noalloc-api с версии 0.0.13 — KMP, поэтому подходит и нативным
+                // целям, и JS/wasmJs (раньше был JVM-jar, и копия была обходом).
+                api("pw.binom.noalloc:noalloc-api:0.0.16")
             }
         }
         val commonTest by getting {
